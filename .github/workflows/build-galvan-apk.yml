@@ -89,13 +89,14 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          gradle --no-daemon -p "$PROJECT_DIR/android" :app:assembleDebug
+          gradle --no-daemon --stacktrace -p "$PROJECT_DIR/android" :app:assembleDebug
 
           APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK" || { echo "::error::Gradle finished without producing app-debug.apk."; exit 1; }
 
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | head -n 8
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > "$RUNNER_TEMP/apk-badging.txt"
+          sed -n '1,8p' "$RUNNER_TEMP/apk-badging.txt"
           echo "APK_PATH=$APK" >> "$GITHUB_ENV"
 
       - name: Upload APK artifact
