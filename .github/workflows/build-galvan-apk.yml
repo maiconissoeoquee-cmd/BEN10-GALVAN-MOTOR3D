@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag containing the GALVAN source ZIP"
+        description: "Published release tag containing the GALVAN source ZIP"
         required: true
         default: "v0.0.7"
         type: string
@@ -20,26 +20,46 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout build pipeline
         uses: actions/checkout@v4
 
-      - name: Download GALVAN source archive
+      - name: Download and validate GALVAN source archive
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_ASSET: ${{ inputs.source_asset_name }}
+        shell: bash
         run: |
+          set -Eeuo pipefail
           mkdir -p incoming project
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET" --dir incoming
-          test -s "incoming/$SOURCE_ASSET"
-          unzip -q "incoming/$SOURCE_ASSET" -d project
-          PROJECT_DIR="$(find project -mindepth 2 -maxdepth 2 -name CMakeLists.txt -print -quit | xargs dirname)"
-          test -n "$PROJECT_DIR"
-          test -f "$PROJECT_DIR/android/app/build.gradle"
-          test -f "$PROJECT_DIR/android/app/src/main/AndroidManifest.xml"
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error title=Release not found::The published release '$RELEASE_TAG' does not exist in $GITHUB_REPOSITORY."
+            exit 1
+          fi
+
+          if ! gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET" --dir incoming; then
+            echo "::error title=Source ZIP missing::Attach '$SOURCE_ASSET' to release '$RELEASE_TAG' before starting the APK build."
+            exit 1
+          fi
+
+          ARCHIVE="incoming/$SOURCE_ASSET"
+          test -s "$ARCHIVE" || { echo "::error::Downloaded source archive is missing or empty."; exit 1; }
+          unzip -tq "$ARCHIVE"
+          unzip -q "$ARCHIVE" -d project
+
+          GRADLE_FILE="$(find project -type f -path '*/android/app/build.gradle' -print -quit)"
+          if [[ -z "$GRADLE_FILE" ]]; then
+            echo "::error title=Invalid source ZIP::Could not find android/app/build.gradle inside the extracted project."
+            exit 1
+          fi
+
+          PROJECT_DIR="${GRADLE_FILE%/android/app/build.gradle}"
+          test -f "$PROJECT_DIR/CMakeLists.txt" || { echo "::error::CMakeLists.txt is missing from the project root."; exit 1; }
+          test -f "$PROJECT_DIR/android/app/src/main/AndroidManifest.xml" || { echo "::error::AndroidManifest.xml is missing."; exit 1; }
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
@@ -52,7 +72,9 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install Android build components
+        shell: bash
         run: |
+          set -Eeuo pipefail
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
 
@@ -61,20 +83,25 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build installable debug APK
+      - name: Build and verify installable debug APK
         env:
           PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        shell: bash
         run: |
-          gradle --no-daemon -p "$PROJECT_DIR/android" assembleDebug
+          set -Eeuo pipefail
+          gradle --no-daemon -p "$PROJECT_DIR/android" :app:assembleDebug
+
           APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
+          test -s "$APK" || { echo "::error::Gradle finished without producing app-debug.apk."; exit 1; }
+
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | head -n 8
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: BEN10-GALVAN-v007-debug-apk
-          path: project/*/android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 30
